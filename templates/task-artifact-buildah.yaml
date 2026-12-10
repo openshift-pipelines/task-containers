@@ -1,0 +1,205 @@
+{{- /*
+  artifact-buildah — variant of buildah that consumes the build context as a
+  Tekton content artifact input and records the pushed image as a reference
+  artifact output.
+
+  Differences from buildah:
+    - no `source` workspace: the build context is fetched and digest-verified
+      by the platform from the producing task's artifact output (bind it via
+      `from: tasks.<producer>.outputs.source` in the Pipeline)
+    - new `image` reference artifact output with `subject: true`: the step
+      pushes the image and writes `IMAGE@sha256:<digest>` to the output URI;
+      the platform records it in the TaskRun status as a reference artifact,
+      marked as the SLSA attestation subject
+    - SKIP_PUSH is kept for catalog parity, but with artifact outputs the task
+      then fails at the artifact stage: declarations are static and the
+      platform enforces them, so an unproduced output cannot be skipped
+    - requires the `enable-artifacts` feature gate
+*/ -}}
+{{- $annotations := deepCopy (.Values.annotations | default dict) -}}
+{{- $_ := set $annotations "tekton.dev/pipelines.minVersion" "1.26.0" -}}
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: artifact-buildah
+  labels:
+    app.kubernetes.io/version: {{ .Chart.Version }}
+  annotations:
+{{- $annotations | toYaml | nindent 4 }}
+spec:
+  description: |
+    Build source (received as a Tekton content artifact input) into a
+    container image and push it to a container registry, recording the pushed
+    image as a reference artifact (SLSA subject).
+
+    Unlike the buildah task, the build context is not mounted from a
+    (PVC-backed) workspace: it is fetched and digest-verified by the platform
+    from the producing task's artifact output.
+
+    Requires the `enable-artifacts` feature gate to be set.
+
+  workspaces:
+    - name: dockerconfig
+      description: >-
+        An optional workspace that allows providing a .docker/config.json file
+        for Buildah to access the container registry.
+        The file should be placed at the root of the Workspace with name config.json
+        or .dockerconfigjson.
+      optional: true
+
+  params:
+    - name: IMAGE
+      type: string
+      description: |
+        Fully qualified container image name to be built by buildah.
+    - name: DOCKERFILE
+      type: string
+      default: ./Dockerfile
+      description: |
+        Path to the `Dockerfile` (or `Containerfile`) relative to the `source` artifact input.
+    - name: BUILD_ARGS
+      type: array
+      default:
+        - ""
+      description: |
+        Dockerfile build arguments, array of key=value
+
+{{- include "params_buildah_common" . | nindent 4 }}
+{{- include "params_common" . | nindent 4 }}
+
+  results:
+{{- include "results_buildah" . | nindent 4 }}
+
+  artifacts:
+    inputs:
+      - name: source
+        type: content
+        description: |
+          Container build context, fetched and digest-verified by the platform
+          from the producing task's artifact output (replaces the `source`
+          workspace).
+    outputs:
+      - name: image
+        type: reference
+        subject: true
+        description: |
+          The pushed image, recorded as uri@digest. Marked as the SLSA
+          attestation subject and the referrers attachment point.
+
+  stepTemplate:
+    env:
+{{- $variables := list
+      "params.IMAGE"
+      "params.CONTEXT"
+      "params.DOCKERFILE"
+      "params.FORMAT"
+      "params.STORAGE_DRIVER"
+      "params.BUILD_EXTRA_ARGS"
+      "params.PUSH_EXTRA_ARGS"
+      "params.SKIP_PUSH"
+      "params.TLS_VERIFY"
+      "params.VERBOSE"
+      "workspaces.dockerconfig.bound"
+      "workspaces.dockerconfig.path"
+      "results.IMAGE_URL.path"
+      "results.IMAGE_DIGEST.path"
+      "inputs.source.path"
+      "outputs.image.uri"
+}}
+{{- include "environment" ( list $variables ) | nindent 6 }}
+
+  steps:
+    - name: build-and-push
+      image: {{ .Values.images.buildah }}
+      workingDir: $(inputs.source.path)
+      args:
+        - $(params.BUILD_ARGS[*])
+      script: |
+        #!/usr/bin/env bash
+        set -eu -o pipefail
+
+        if [[ "${PARAMS_VERBOSE}" == "true" ]]; then
+          set -x
+        fi
+
+        # Handle optional dockerconfig secret
+        if [[ "${WORKSPACES_DOCKERCONFIG_BOUND}" == "true" ]]; then
+          # if config.json exists at workspace root, we use that
+          if test -f "${WORKSPACES_DOCKERCONFIG_PATH}/config.json"; then
+            export DOCKER_CONFIG="${WORKSPACES_DOCKERCONFIG_PATH}"
+
+            # else we look for .dockerconfigjson at the root
+          elif test -f "${WORKSPACES_DOCKERCONFIG_PATH}/.dockerconfigjson"; then
+            # ensure .docker exist before the copying the content
+            if [ ! -d "$HOME/.docker" ]; then
+              mkdir -p "$HOME/.docker"
+            fi
+            cp "${WORKSPACES_DOCKERCONFIG_PATH}/.dockerconfigjson" "$HOME/.docker/config.json"
+            export DOCKER_CONFIG="$HOME/.docker"
+
+            # need to error out if neither files are present
+          else
+            echo "neither 'config.json' nor '.dockerconfigjson' found at workspace root"
+            exit 1
+          fi
+        fi
+
+        function _buildah() {
+          buildah \
+            --storage-driver="${PARAMS_STORAGE_DRIVER}" \
+            --tls-verify="${PARAMS_TLS_VERIFY}" \
+            "$@"
+        }
+
+        #
+        # Build
+        #
+
+        BUILD_ARGS=()
+        for buildarg in "$@"; do
+          BUILD_ARGS+=("--build-arg=$buildarg")
+        done
+
+        _buildah bud "${BUILD_ARGS[@]}" ${PARAMS_BUILD_EXTRA_ARGS} \
+          --format="${PARAMS_FORMAT}" \
+          --file="${INPUTS_SOURCE_PATH}/${PARAMS_DOCKERFILE}" \
+          --tag="${PARAMS_IMAGE}" \
+          "${INPUTS_SOURCE_PATH}/${PARAMS_CONTEXT}"
+
+        if [[ "${PARAMS_SKIP_PUSH}" == "true" ]]; then
+          # NOTE: the `image` artifact output is then not produced, and the
+          # platform (which enforces declared outputs) fails the task at the
+          # artifact stage. See the task header comment.
+          echo "Skipping pushing '${PARAMS_IMAGE}' to the container registry!"
+          exit 0
+        fi
+
+        #
+        # Push
+        #
+
+        digest_file="/tmp/buildah-digest.txt"
+
+        _buildah push ${PARAMS_PUSH_EXTRA_ARGS} \
+          --digestfile="${digest_file}" \
+          "${PARAMS_IMAGE}" \
+          "docker://${PARAMS_IMAGE}"
+
+        digest_sum="$(cat ${digest_file})"
+
+        #
+        # Results
+        #
+
+        echo -n "${PARAMS_IMAGE}" | tee "${RESULTS_IMAGE_URL_PATH}"
+        echo -n "${digest_sum}" | tee "${RESULTS_IMAGE_DIGEST_PATH}"
+
+        # Reference artifact: uri@digest — the platform records it in the
+        # TaskRun status (subject: true → SLSA subject + referrers
+        # attachment point). The digest is required; a reference without one
+        # is rejected.
+        printf '%s@%s' "${PARAMS_IMAGE}" "${digest_sum}" > "${OUTPUTS_IMAGE_URI}"
+      securityContext:
+        capabilities:
+          add: ["SETFCAP"]
